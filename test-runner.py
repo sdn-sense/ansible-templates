@@ -40,6 +40,7 @@ TODO:
     2. Log all ansible events
 """
 import argparse
+import ast
 import os
 import pprint
 import sys
@@ -180,14 +181,33 @@ def renderDryRun(hostvars, templateKey):
     templatePath = os.path.join(TEMPLATES_DIR, templateName)
     with open(templatePath, "r", encoding="utf-8") as fd:
         content = fd.read()
-    # Ansible's `template` module strips a leading `#jinja2: ...` override line
-    # before rendering; replicate that so dry-run output matches the real push.
-    lines = content.splitlines(keepends=True)
-    if lines and lines[0].startswith("#jinja2:"):
-        content = "".join(lines[1:])
-    env = Environment(loader=FileSystemLoader(TEMPLATES_DIR), trim_blocks=True, lstrip_blocks=True)
+    content, overrides = parseJinja2Overrides(content, templateName)
+    env = Environment(loader=FileSystemLoader(TEMPLATES_DIR), **overrides)
     template = env.from_string(content)
     return template.render(**hostvars).strip("\n")
+
+
+def parseJinja2Overrides(content, templateName):
+    """Strip a leading `#jinja2:` override line and parse it the way ansible-core does.
+
+    ansible-core 2.19+ evaluates each value with ast.literal_eval and rejects
+    a bool option given as a string (`trim_blocks: "True"`), failing the
+    template task on the device push. Raise the same error here so --dry-run
+    catches it instead of rendering output the real apply would never produce.
+    """
+    # ansible defaults trim_blocks to True, unlike plain Jinja2
+    overrides = {"trim_blocks": True}
+    if not content.startswith("#jinja2:"):
+        return content, overrides
+    line, _, content = content.partition("\n")
+    for pair in line[len("#jinja2:"):].split(","):
+        key, _, val = pair.partition(":")
+        key = key.strip()
+        value = ast.literal_eval(val.strip())
+        if key in ("trim_blocks", "lstrip_blocks", "keep_trailing_newline") and not isinstance(value, bool):
+            raise ValueError(f"{templateName}: #jinja2: {key} must be a bool, got {value!r}; ansible-core 2.19+ rejects this template")
+        overrides[key] = value
+    return content, overrides
 
 
 def saveOutput(inJson, filename, outputdir):
@@ -218,6 +238,9 @@ def runAnsible(playbook, inventory, host=None, saveFacts=False, verbosity=DEFAUL
     if host:
         kwargs["limit"] = host
     r = ansible_runner.run(**kwargs)
+    if not r.stats:
+        # ansible-runner leaves stats unset when the playbook fails before any host runs (e.g. an unknown module)
+        sys.exit(f"{playbook} produced no Ansible stats (status {r.status}, rc {r.rc}). See the Ansible error above.")
     for evtHost, _ in r.stats.get("failures", {}).items():
         for host_events in r.host_events(evtHost):
             if host_events["event"] != "runner_on_failed":

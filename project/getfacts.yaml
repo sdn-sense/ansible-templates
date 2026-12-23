@@ -31,12 +31,6 @@
     register: facts
     when: ansible_network_os is defined and ansible_network_os == "sense.sonic.sonic"
 
-  - name: Gather RARE FreeRTR Facts
-    sense.freertr.freertr_facts:
-      gather_subset: all
-    register: facts
-    when: ansible_network_os is defined and ansible_network_os == "sense.freertr.freertr"
-
   - name: Gather all Cisco NX facts
     sense.cisconx9.cisconx9_facts:
       gather_subset: all
